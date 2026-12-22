@@ -25,7 +25,8 @@
 //
 // After a successful hand-off, it also sends two emails via Resend: a
 // branded confirmation to the visitor (buildConfirmationEmailHtml /
-// sendConfirmationEmail, blind-copied to CONFIRMATION_COPY_TO) and a copy of the inquiry to the sales team
+// sendConfirmationEmail, with a separate copy to CONFIRMATION_COPY_TO that also
+// shows the visitor's email address) and a copy of the inquiry to the sales team
 // (INQUIRY_NOTIFY_TO, sendInquiryNotification). Both run in the background
 // via context.waitUntil so a slow or failed email never turns an otherwise
 // successful submission into an error for the visitor — their message is
@@ -91,8 +92,10 @@ function json(body, status) {
 const RESEND_API_URL = 'https://api.resend.com/emails';
 const EMAIL_FROM = 'AAA International Seafood <no-reply@aaainternationalseafood.com>';
 const EMAIL_SUBJECT = "We've received your message — AAA International Seafood";
-// Brian gets a blind copy of every confirmation the visitor receives, so he
-// sees exactly what the customer was sent (the visitor doesn't see this address).
+// Brian gets his own copy of every confirmation the visitor receives, so he
+// sees exactly what the customer was sent. It's sent as a separate email
+// (not a blind copy) because his copy also lists the customer's email
+// address, which the customer's own confirmation leaves out.
 const CONFIRMATION_COPY_TO = 'corporate@aaainternationalseafood.com';
 
 function escapeHtml(str) {
@@ -113,8 +116,9 @@ function escapeHtml(str) {
 // refuses links and drops spam before any email is sent, so the message
 // can't carry a link.) Matches the site's design system (dark green header,
 // cream recap box, red contact strip) and stacks the contact strip to one
-// column under 600px for phone-width inboxes.
-function buildConfirmationEmailHtml({ business, city, phone, language, interest, message }) {
+// column under 600px for phone-width inboxes. Pass `email` only for the
+// company's copy: it adds an Email row the customer's version doesn't have.
+function buildConfirmationEmailHtml({ business, city, phone, language, interest, message, email }) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -232,7 +236,11 @@ function buildConfirmationEmailHtml({ business, city, phone, language, interest,
           <div class="recap-row">
             <span class="recap-label">Phone</span>
             <span class="recap-value">${escapeHtml(phone)}</span>
-          </div>
+          </div>${email ? `
+          <div class="recap-row">
+            <span class="recap-label">Email</span>
+            <span class="recap-value"><a href="mailto:${escapeHtml(email)}" style="color:#c1392b;">${escapeHtml(email)}</a></span>
+          </div>` : ''}
           <div class="recap-row">
             <span class="recap-label">Preferred Contact Language</span>
             <span class="recap-value">${escapeHtml(language)}</span>
@@ -287,27 +295,30 @@ async function sendConfirmationEmail(env, { business, city, phone, email, langua
     return;
   }
 
-  const html = buildConfirmationEmailHtml({ business, city, phone, language, interest, message });
+  const fields = { business, city, phone, language, interest, message };
+  const send = async (to, html, which) => {
+    const resp = await fetch(RESEND_API_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ from: EMAIL_FROM, to, subject: EMAIL_SUBJECT, html }),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      console.error(`Resend API error on ${which} (${resp.status}): ${errText}`);
+    }
+  };
 
-  const resp = await fetch(RESEND_API_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      from: EMAIL_FROM,
-      to: email,
-      bcc: [CONFIRMATION_COPY_TO],
-      subject: EMAIL_SUBJECT,
-      html,
-    }),
-  });
-
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    console.error(`Resend API error (${resp.status}): ${errText}`);
-  }
+  // The customer's confirmation (no email row), then the company's copy (with
+  // the customer's email). Sent separately so one failing never stops the other.
+  await Promise.all([
+    send(email, buildConfirmationEmailHtml(fields), 'confirmation').catch((err) =>
+      console.error('Failed to send confirmation:', err)),
+    send(CONFIRMATION_COPY_TO, buildConfirmationEmailHtml({ ...fields, email }), 'company copy').catch((err) =>
+      console.error('Failed to send company copy of confirmation:', err)),
+  ]);
 }
 
 // --- Inquiry copy for the sales team (sent via Resend) -----------------------
